@@ -647,76 +647,92 @@ where
     L: Language + Display + 'static,
     A: Analysis<L> + Default,
 {
+    // Walk over the wrap_ints-renamed source forms so numeric literals appear
+    // as their renamed forms (e.g. n_1, r_1_2) rather than raw "1" / "1/2".
     let mut set: HashSet<(String, usize)> = Default::default();
 
-    let mut const_set: HashSet<String> = Default::default();
+    let mut walk = |sexp: &Sexp| collect_ops_in_sexp(sexp, &mut set);
 
     for rule in rules {
-        set = set
-            .union(&get_z3_funcs(rule.searcher.get_pattern_ast().unwrap()))
-            .cloned()
-            .collect();
-        set = set
-            .union(&get_z3_funcs(rule.applier.get_pattern_ast().unwrap()))
-            .cloned()
-            .collect();
+        let lhs = rule.searcher.get_pattern_ast().unwrap();
+        let rhs = rule.applier.get_pattern_ast().unwrap();
+        let lhs_sexp = wrap_ints(symbolic_expressions::parser::parse_str(&lhs.to_string()).unwrap());
+        let rhs_sexp = wrap_ints(symbolic_expressions::parser::parse_str(&rhs.to_string()).unwrap());
+        walk(&lhs_sexp);
+        walk(&rhs_sexp);
     }
+    let start_sexp = wrap_ints(symbolic_expressions::parser::parse_str(&start.to_string()).unwrap());
+    let end_sexp = wrap_ints(symbolic_expressions::parser::parse_str(&end.to_string()).unwrap());
+    walk(&start_sexp);
+    walk(&end_sexp);
 
-    for node in start.as_ref() {
-        set.insert((node.to_string(), node.children().len()));
-    }
-
-    for node in end.as_ref() {
-        set.insert((node.to_string(), node.children().len()));
-    }
-
-    let mut res = vec!["(declare-fun wrap-rat (Real) A)".to_string()];
+    let mut funs = vec![];
     let mut consts = vec![];
-
-    for s in set {
-        if s.1 > 0 {
-            let avec = vec!["A"; s.1];
-            res.push(format!("(declare-fun {} ({}) A)", s.0, avec.join(" ")));
+    for (name, arity) in set {
+        // Skip pattern variables (`?x` etc.); they're not symbols.
+        if name.starts_with('?') {
+            continue;
+        }
+        if arity > 0 {
+            let args = vec!["A"; arity].join(" ");
+            funs.push(format!("(declare-fun {} ({}) A)", name, args));
         } else {
-            if s.0.parse::<i64>().is_err() {
-                if s.0.parse::<Ratio<BigInt>>().is_err() {
-                    consts.push(format!("(declare-const {} A)", s.0));
+            consts.push(format!("(declare-const {} A)", name));
+        }
+    }
+    (funs, consts)
+}
+
+/// Collect (op_name, arity) pairs appearing in an Sexp tree.
+fn collect_ops_in_sexp(sexp: &Sexp, out: &mut HashSet<(String, usize)>) {
+    match sexp {
+        Sexp::String(s) => {
+            out.insert((s.clone(), 0));
+        }
+        Sexp::List(l) => {
+            if let Some(Sexp::String(head)) = l.first() {
+                out.insert((head.clone(), l.len() - 1));
+                for c in &l[1..] {
+                    collect_ops_in_sexp(c, out);
                 }
             }
         }
+        Sexp::Empty => {}
     }
-
-    (res, consts)
 }
 
 fn get_const_fold_rewrites() -> Vec<String> {
-    let mut res = vec![];
-
-    let ops = vec!["+", "-", "*", "/"];
-    for op in ops {
-        res.push(format!("(assert (forall ((?t A) (?x Real) (?y Real)) (= ({} ?t (wrap-rat ?x) (wrap-rat ?y)) (wrap-rat ({} ?x ?y)))))", op, op));
-    }
-    res
+    // Constant-folding axioms intentionally omitted. Herbie's modern egg
+    // operator names (e.g. +.f64, +.f32, +) collide with SMT-LIB built-in
+    // arithmetic when we declare them as uninterpreted (A A) A functions,
+    // which makes wrap-rat-style folding axioms ill-typed. Treat numeric
+    // literals as plain uninterpreted constants of sort A; constant folding
+    // shows up only via Herbie's own folding rules (or, for grounded
+    // queries, via the equalities egg already derived).
+    vec![]
 }
 
+/// Rename numeric literals to safe uninterpreted-constant names so they
+/// don't collide with SMT-LIB's built-in numeric literals (which carry
+/// sort Int / Real). After this, every leaf is either a bare symbol or an
+/// `n_<digits>` / `r_<num>_<den>` constant of sort A.
 fn wrap_ints(sexp: Sexp) -> Sexp {
     match sexp {
         Sexp::List(l) => Sexp::List(l.into_iter().map(wrap_ints).collect()),
         Sexp::String(s) => {
             if s.parse::<i64>().is_ok() {
-                Sexp::List(vec![Sexp::String("wrap-rat".to_string()), Sexp::String(s)])
+                Sexp::String(format!("n_{}", s.replace('-', "neg")))
             } else if let Ok(num) = s.parse::<Ratio<BigInt>>() {
-                let rat_sexp = Sexp::List(vec![
-                    Sexp::String("/".to_string()),
-                    Sexp::String(num.numer().to_string()),
-                    Sexp::String(num.denom().to_string()),
-                ]);
-                Sexp::List(vec![Sexp::String("wrap-rat".to_string()), rat_sexp])
+                Sexp::String(format!(
+                    "r_{}_{}",
+                    num.numer().to_string().replace('-', "neg"),
+                    num.denom()
+                ))
             } else {
                 Sexp::String(s)
             }
         }
-        Empty => Empty,
+        Sexp::Empty => Sexp::Empty,
     }
 }
 
@@ -734,6 +750,18 @@ where
     for rule in rules {
         let left_pat = rule.searcher.get_pattern_ast().unwrap();
         let right_pat = rule.applier.get_pattern_ast().unwrap();
+
+        // SMT-LIB requires :pattern triggers to be terms, not bare variables.
+        // A rule whose LHS is a single variable (e.g. `?a -> (pow ?a 1)`)
+        // can't have a useful trigger and would also match every term, so
+        // it isn't useful as an axiom. Skip such rules.
+        let lhs_nodes = left_pat.as_ref();
+        if lhs_nodes.len() == 1 {
+            if let ENodeOrVar::Var(_) = lhs_nodes[0] {
+                continue;
+            }
+        }
+
         let left = pat_to_z3_string(left_pat);
         let right = pat_to_z3_string(right_pat);
         let mut vars: HashSet<String> = Default::default();
@@ -759,7 +787,13 @@ where
                     .join(" ")
             );
 
-            format!("(assert (forall {} (= {} {})))", vars_str, left, right)
+            // Per-paper: trigger on the LHS of the equality.
+            format!(
+                "(assert (forall {vars} (! (= {lhs} {rhs}) :pattern ({lhs}))))",
+                vars = vars_str,
+                lhs = left,
+                rhs = right
+            )
         };
         results.push(final_str);
     }
@@ -767,13 +801,17 @@ where
     results
 }
 
-fn test_z3<L, A>(rules: &[egg::Rewrite<L, A>], start: egg::RecExpr<L>, end: egg::RecExpr<L>)
+fn build_smt_query<L, A>(
+    rules: &[egg::Rewrite<L, A>],
+    start: &egg::RecExpr<L>,
+    end: &egg::RecExpr<L>,
+) -> String
 where
     L: Language + Display + 'static,
     A: Analysis<L> + Default,
 {
     let quantified_rewrites = get_z3_rewrites(rules);
-    let (funs, consts) = get_all_z3_funcs_consts(rules, &start, &end);
+    let (funs, consts) = get_all_z3_funcs_consts(rules, start, end);
 
     let goal_string = format!(
         "(assert (not (= {} {})))",
@@ -781,15 +819,7 @@ where
         wrap_ints(end.to_sexp(end.as_ref().len() - 1))
     );
 
-    let mut z3_process = Command::new("z3")
-        .arg("-smt2")
-        .arg("-in")
-        .stdin(Stdio::piped())
-        //.stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    let z3_input = vec![
+    vec![
         "(set-option :produce-proofs true)".to_string(),
         "(declare-sort A)".to_string(),
         consts.join("\n"),
@@ -799,9 +829,23 @@ where
         "(check-sat)".to_string(),
         "(get-proof)".to_string(),
     ]
-    .join("\n");
+    .join("\n")
+}
 
-    //println!("{}", z3_input);
+#[allow(dead_code)]
+fn test_z3<L, A>(rules: &[egg::Rewrite<L, A>], start: egg::RecExpr<L>, end: egg::RecExpr<L>)
+where
+    L: Language + Display + 'static,
+    A: Analysis<L> + Default,
+{
+    let z3_input = build_smt_query(rules, &start, &end);
+
+    let mut z3_process = Command::new("z3")
+        .arg("-smt2")
+        .arg("-in")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
 
     let z3_in = z3_process.stdin.as_mut().unwrap();
     z3_in.write_all(z3_input.as_bytes()).unwrap();
@@ -809,8 +853,290 @@ where
     drop(z3_in);
 
     z3_process.wait().unwrap();
-    //let output = z3_process.wait_with_output().unwrap();
-    //println!("Output from z3 = {:?}", output);
+}
+
+//
+// Grounded SMT: walk the flat explanation produced by egg, extract one
+// (subterm = subterm) ground equality per rewrite step, and emit a
+// quantifier-free UF query. This is what a pure CC solver would consume.
+//
+
+/// Walk a FlatTerm and produce a clean Sexp with rule annotations stripped.
+fn flat_term_clean_sexp<L: Language + Display>(t: &FlatTerm<L>) -> Sexp {
+    let op = Sexp::String(t.node.to_string());
+    if t.node.is_leaf() {
+        op
+    } else {
+        let mut v = vec![op];
+        for child in &t.children {
+            v.push(flat_term_clean_sexp(child));
+        }
+        Sexp::List(v)
+    }
+}
+
+/// Walk paired FlatTerms `(before, after)` from one step `i -> i+1`. The
+/// annotation on `after` (forward_rule or backward_rule) marks where the
+/// rule fired in this step. Annotations on `before` are stale -- they
+/// describe the *previous* step's rewrite site -- so we ignore them.
+///
+/// At the marked site, emit the clean-Sexp pair (subtree before, subtree
+/// after). FlatExplanation guarantees exactly one rewrite per step.
+fn collect_rewrite_sites<L: Language + Display>(
+    before: &FlatTerm<L>,
+    after: &FlatTerm<L>,
+    out: &mut Vec<(Sexp, Sexp)>,
+) {
+    if after.forward_rule.is_some() || after.backward_rule.is_some() {
+        out.push((flat_term_clean_sexp(before), flat_term_clean_sexp(after)));
+        return;
+    }
+    for (b, a) in before.children.iter().zip(after.children.iter()) {
+        collect_rewrite_sites(b, a, out);
+    }
+}
+
+/// Collect every (op, arity) pair appearing in a Sexp. Used to know which
+/// uninterpreted functions / constants to declare.
+fn sexp_collect_ops(sexp: &Sexp, out: &mut HashSet<(String, usize)>) {
+    match sexp {
+        Sexp::String(s) => {
+            out.insert((s.clone(), 0));
+        }
+        Sexp::List(l) => {
+            if let Some(Sexp::String(head)) = l.first() {
+                out.insert((head.clone(), l.len() - 1));
+                for child in &l[1..] {
+                    sexp_collect_ops(child, out);
+                }
+            }
+        }
+        Sexp::Empty => {}
+    }
+}
+
+/// Build a quantifier-free UF query from the full set of rule applications
+/// performed by egg during saturation. Each rule application becomes one
+/// ground equality; the goal is `(not (= start end))`. The CC solver must
+/// search through this fact set to derive start = end via congruence + the
+/// equalities. This is the "Option A" benchmark from the discussion --
+/// includes rule firings even when both sides were already in the same
+/// e-class.
+pub fn build_grounded_smt_query<L: Language + Display>(
+    start: &egg::RecExpr<L>,
+    end: &egg::RecExpr<L>,
+    rule_unions: &[(Symbol, FlatTerm<L>, FlatTerm<L>)],
+) -> String {
+    // 1. Convert each rule union into a (lhs, rhs) clean-Sexp pair.
+    let equalities: Vec<(Sexp, Sexp)> = rule_unions
+        .iter()
+        .map(|(_name, a, b)| (flat_term_clean_sexp(a), flat_term_clean_sexp(b)))
+        .map(|(a, b)| (wrap_ints(a), wrap_ints(b)))
+        .collect();
+    let start_sexp =
+        wrap_ints(symbolic_expressions::parser::parse_str(&start.to_string()).unwrap());
+    let end_sexp =
+        wrap_ints(symbolic_expressions::parser::parse_str(&end.to_string()).unwrap());
+
+    // 3. Collect declarations.
+    let mut ops: HashSet<(String, usize)> = Default::default();
+    for (b, a) in &equalities {
+        sexp_collect_ops(b, &mut ops);
+        sexp_collect_ops(a, &mut ops);
+    }
+    sexp_collect_ops(&start_sexp, &mut ops);
+    sexp_collect_ops(&end_sexp, &mut ops);
+
+    let mut funs = vec![];
+    let mut consts = vec![];
+    for (name, arity) in ops {
+        if arity > 0 {
+            let args = vec!["A"; arity].join(" ");
+            funs.push(format!("(declare-fun {} ({}) A)", name, args));
+        } else {
+            consts.push(format!("(declare-const {} A)", name));
+        }
+    }
+
+    // 4. Emit.
+    let mut out = String::new();
+    out.push_str("(set-logic QF_UFNRA)\n");
+    out.push_str("(set-option :produce-proofs true)\n");
+    out.push_str("(declare-sort A 0)\n");
+    for c in &consts {
+        out.push_str(c);
+        out.push('\n');
+    }
+    for f in &funs {
+        out.push_str(f);
+        out.push('\n');
+    }
+    for (b, a) in &equalities {
+        out.push_str(&format!("(assert (= {} {}))\n", b, a));
+    }
+    out.push_str(&format!(
+        "(assert (not (= {} {})))\n",
+        start_sexp, end_sexp
+    ));
+    out.push_str("(check-sat)\n");
+    out
+}
+
+/// MVP: read one proof-examples line and emit one .smt2 file per (start,end)
+/// pair into ./smt-out/. Runs as `cargo test emit_smt_single`.
+mod smt_emit {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use symbolic_expressions::{parser, Sexp};
+
+    fn unwrap_sexp_list<'a>(sexp: &'a Sexp) -> &'a Vec<Sexp> {
+        if let Sexp::List(l) = sexp {
+            l
+        } else {
+            panic!("Expected a list, got: {}", sexp);
+        }
+    }
+
+    fn unwrap_sexp_string<'a>(sexp: &'a Sexp) -> &'a str {
+        if let Sexp::String(s) = sexp {
+            s
+        } else {
+            panic!("Expected a string, got: {}", sexp);
+        }
+    }
+
+    /// Convert a parsed s-expression back into its source-form string,
+    /// suitable for `Pattern::from_str` / `RecExpr::from_str`.
+    fn sexp_to_source(sexp: &Sexp) -> String {
+        sexp.to_string()
+    }
+
+    /// Parse `((start end) ((rule-name lhs rhs) ...))` and return
+    /// (start_string, end_string, rules).
+    fn parse_proof_file(contents: &str) -> (String, String, Vec<Rewrite>) {
+        let parsed = parser::parse_str(contents.trim())
+            .expect("parse proof-examples file");
+        let outer = unwrap_sexp_list(&parsed);
+        assert_eq!(outer.len(), 2, "expected ((start end) (rules...))");
+        let pair = unwrap_sexp_list(&outer[0]);
+        assert_eq!(pair.len(), 2, "expected (start end)");
+        let start_s = sexp_to_source(&pair[0]);
+        let end_s = sexp_to_source(&pair[1]);
+
+        let rule_list = unwrap_sexp_list(&outer[1]);
+        let mut rules: Vec<Rewrite> = Vec::with_capacity(rule_list.len());
+        for r in rule_list {
+            let triple = unwrap_sexp_list(r);
+            assert_eq!(triple.len(), 3, "expected (rule-name lhs rhs)");
+            let name = sexp_to_source(&triple[0]);
+            let lhs = sexp_to_source(&triple[1]);
+            let rhs = sexp_to_source(&triple[2]);
+            // Some Herbie rules have side conditions / non-pattern fragments
+            // we can't represent; skip those gracefully.
+            let lhs_pat = match Pattern::from_str(&lhs) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let rhs_pat = match Pattern::from_str(&rhs) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            match Rewrite::new(name, lhs_pat, rhs_pat) {
+                Ok(r) => rules.push(r),
+                Err(_) => continue,
+            }
+        }
+        (start_s, end_s, rules)
+    }
+
+    /// Read one proof-examples file (new format: per-file rules included)
+    /// and emit one quantified .smt2 + one grounded .smt2.
+    fn emit_for_file(file: &Path, out_dir: &Path) -> usize {
+        let contents = fs::read_to_string(file).expect("read proof-examples file");
+        let stem = file.file_stem().unwrap().to_string_lossy().to_string();
+        let (start_s, end_s, rules) = parse_proof_file(&contents);
+
+        let start: egg::RecExpr<_> = start_s.parse().expect("parse start expr");
+        let end: egg::RecExpr<_> = end_s.parse().expect("parse end expr");
+
+        // Quantified SMT (no egg run needed).
+        let smt_q = build_smt_query(&rules, &start, &end);
+        let path_q = out_dir.join(format!("{}.smt2", stem));
+        fs::write(&path_q, smt_q).expect("write quantified smt2");
+        println!("wrote {}", path_q.display());
+
+        // Grounded SMT: build runner, saturate, ask for explanation.
+        if start.to_string() == end.to_string() {
+            return 1;
+        }
+        let mut runner = Runner::new(Default::default())
+            .with_explanations_enabled()
+            .with_expr(&start)
+            .with_expr(&end)
+            .with_node_limit(usize::MAX)
+            .with_iter_limit(usize::MAX)
+            // Cap saturation time so a single hard proof doesn't stall the
+            // pipeline. Proofs that don't saturate within this window get
+            // their grounded SMT skipped (quantified is already emitted).
+            .with_time_limit(Duration::from_secs(120))
+            .with_hook(|r| {
+                if r.egraph.analysis.unsound.load(Ordering::SeqCst) {
+                    Err("Unsoundness detected".into())
+                } else {
+                    Ok(())
+                }
+            });
+        runner = runner.run(&rules);
+
+        // If standalone egg still doesn't see start ~ end (e.g. saturation
+        // hasn't reached it because of a rule difference), skip the grounded
+        // version rather than panic; the quantified file was already written.
+        let start_id = runner.egraph.lookup_expr(&start);
+        let end_id = runner.egraph.lookup_expr(&end);
+        let equal = match (start_id, end_id) {
+            (Some(a), Some(b)) => runner.egraph.find(a) == runner.egraph.find(b),
+            _ => false,
+        };
+        if !equal {
+            println!(
+                "[WARN] standalone egg could not prove start ~ end; \
+                 skipping grounded SMT for {}",
+                stem
+            );
+            return 1;
+        }
+
+        let _ = runner.explain_equivalence(&start, &end, 0, false);
+        let unions = runner.egraph.rule_unions();
+        let smt_g = build_grounded_smt_query(&start, &end, &unions);
+        let path_g = out_dir.join(format!("{}.ground.smt2", stem));
+        fs::write(&path_g, smt_g).expect("write grounded smt2");
+        println!("wrote {}", path_g.display());
+
+        1
+    }
+
+    /// Emit SMT for the first proof-examples file from ../herbie/reports/proof-examples/.
+    #[test]
+    fn emit_smt_single() {
+        let in_dir = Path::new("../herbie/reports/proof-examples");
+        let out_dir = Path::new("smt-out");
+        fs::create_dir_all(out_dir).unwrap();
+        let mut entries: Vec<_> = fs::read_dir(in_dir)
+            .expect(
+                "../herbie/reports/proof-examples missing -- run herbie with \
+                 HERBIE_PROOF_DUMP_DIR=$(realpath ../herbie/reports/proof-examples) first",
+            )
+            .filter_map(|e| e.ok())
+            .collect();
+        entries.sort_by_key(|e| e.path());
+        let first = entries.first().expect("no proof-examples files");
+        println!("input file: {}", first.path().display());
+        let n = emit_for_file(&first.path(), out_dir);
+        assert!(n > 0, "expected at least one proof obligation");
+        println!("emitted {} proof obligation(s) to {}", n, out_dir.display());
+    }
 }
 
 #[cfg(feature = "reports")]

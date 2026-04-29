@@ -111,7 +111,7 @@ fn wrap_ints(sexp: Sexp) -> Sexp {
                 Sexp::String(s)
             }
         }
-        Empty => Empty,
+        Sexp::Empty => Sexp::Empty,
     }
 }
 

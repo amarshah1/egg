@@ -14,3 +14,5 @@ TODO.md
 flamegraph.svg
 perf.data*
 .vscode/settings.json
+smt-out/
+Cargo.lock

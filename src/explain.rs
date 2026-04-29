@@ -831,6 +831,66 @@ impl<L: Language> Explain<L> {
         table
     }
 
+    /// Enumerate every rule application recorded in the explain graph.
+    /// Returns one entry per Rule-justified merge -- whether the merge
+    /// actually unioned two distinct e-classes (recorded as a
+    /// `parent_connection`) or fired against two terms that were already
+    /// in the same class (recorded via `alternate_rewrite` as a neighbor
+    /// connection). Each entry is (rule_name, lhs_term, rhs_term) where
+    /// the terms are the actual ground enodes that the rule application
+    /// equated, with direction following the rule's `is_rewrite_forward`
+    /// flag (lhs -> rhs).
+    /// Congruence-justified merges are excluded.
+    pub fn rule_unions(&self) -> Vec<(Symbol, FlatTerm<L>, FlatTerm<L>)> {
+        let mut out = vec![];
+        let mut seen: HashSet<(Id, Id, Symbol)> = HashSet::default();
+        for i in 0..self.explainfind.len() {
+            let i_id = Id::from(i);
+            let n = &self.explainfind[i];
+
+            // 1. parent connection (a real merge).
+            let parent = n.parent_connection.next;
+            if parent != i_id {
+                if let Justification::Rule(rule_name) = &n.parent_connection.justification {
+                    let key = if usize::from(i_id) < usize::from(parent) {
+                        (i_id, parent, *rule_name)
+                    } else {
+                        (parent, i_id, *rule_name)
+                    };
+                    if seen.insert(key) {
+                        let mut a = self.node_to_flat_explanation(i_id);
+                        let mut b = self.node_to_flat_explanation(parent);
+                        if !n.parent_connection.is_rewrite_forward {
+                            std::mem::swap(&mut a, &mut b);
+                        }
+                        out.push((*rule_name, a, b));
+                    }
+                }
+            }
+
+            // 2. neighbor connections (rule fired but classes already equal).
+            for c in &n.neighbors {
+                if let Justification::Rule(rule_name) = &c.justification {
+                    let other = c.next;
+                    let key = if usize::from(i_id) < usize::from(other) {
+                        (i_id, other, *rule_name)
+                    } else {
+                        (other, i_id, *rule_name)
+                    };
+                    if seen.insert(key) {
+                        let mut a = self.node_to_flat_explanation(i_id);
+                        let mut b = self.node_to_flat_explanation(other);
+                        if !c.is_rewrite_forward {
+                            std::mem::swap(&mut a, &mut b);
+                        }
+                        out.push((*rule_name, a, b));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn check_each_explain<N: Analysis<L>>(&self, rules: &[&Rewrite<L, N>]) -> bool {
         let rule_table = Explain::make_rule_table(rules);
         for i in 0..self.explainfind.len() {

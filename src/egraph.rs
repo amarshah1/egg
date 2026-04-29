@@ -872,6 +872,17 @@ impl<L: Language, N: Analysis<L>> EGraph<L, N> {
             panic!("Can't check explain when explanations are off");
         }
     }
+
+    /// Enumerate every rule application performed during saturation.
+    /// Includes both rule-justified merges and rule firings on terms
+    /// that were already in the same e-class. Requires explanations
+    /// mode (`with_explanations_enabled`).
+    pub fn rule_unions(&self) -> Vec<(Symbol, FlatTerm<L>, FlatTerm<L>)> {
+        match &self.explain {
+            Some(explain) => explain.rule_unions(),
+            None => panic!("rule_unions requires explanations to be enabled"),
+        }
+    }
 }
 
 struct EGraphDump<'a, L: Language, N: Analysis<L>>(&'a EGraph<L, N>);
